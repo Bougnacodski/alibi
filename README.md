@@ -14,7 +14,7 @@ It carries over to ad hoc analysis the principles of [Hypotrail](https://github.
 
 ## Status
 
-Walking skeleton (v0.0.1): the engine and its command-line interface (CLI) run on [DuckDB](https://duckdb.org) with synthetic data. Not yet built: platform adapters, agent instructions, the Marimo notebook, training mode.
+Walking skeleton (v0.0.1): the engine and its command-line interface (CLI) run on [DuckDB](https://duckdb.org) with synthetic data. Includes the agent instructions for Claude Code. Not yet built: platform adapters, the Marimo notebook, training mode.
 
 ## Try it
 
@@ -27,6 +27,17 @@ uv run pytest                                     # one test per invariant
 ```
 
 The walkthrough ends with **Not defensible (1)** on purpose: the gap it finds in exploration shrinks from 8.1 to 1.0 on the holdout, and Alibi blocks the finding. Open `examples/campaign/runs/october-campaign/report/analysis.html` to see the report.
+
+## Run an analysis with Claude Code
+
+```sh
+uv tool install --from . alibi          # puts `alibi` on your PATH
+uv run python examples/campaign/make_data.py ~/shop.duckdb
+alibi new ~/analyses/october --db ~/shop.duckdb --source orders --key order_id --type campaign_impact
+cd ~/analyses/october && claude         # then: "Did the October campaign raise average order value?"
+```
+
+`alibi new` installs `CLAUDE.md`, an `alibi` skill and an `/alibi-resume` command in the folder: the agent proposes, the analyst confirms in their own words, and every change goes through `alibi`. Copy the metric contract (`examples/campaign/metrics/revenue.yaml`) next to the analysis and point the question card at it. Keep analysis folders outside any repository with its own `CLAUDE.md`, since Claude Code also reads parent folders.
 
 ## How an analysis runs
 

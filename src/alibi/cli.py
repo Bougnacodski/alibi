@@ -53,6 +53,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--key", required=True, help="Column identifying one row")
     sp.add_argument("--type", required=True, dest="type_id")
     sp.add_argument("--mode", default="guided", choices=["guided", "express"])
+    sp.add_argument("--no-agent-files", action="store_true", help="Do not install CLAUDE.md and the Claude Code skill")
 
     sp = sub.add_parser("status", help="Show the state, the caveats and the next step")
     analysis_arg(sp)
@@ -117,7 +118,10 @@ def build_parser() -> argparse.ArgumentParser:
 
 def dispatch(args) -> dict:
     if args.command == "new":
-        return engine.new(args.path, db=args.db, source=args.source, key=args.key, type_id=args.type_id, mode=args.mode)
+        return engine.new(
+            args.path, db=args.db, source=args.source, key=args.key, type_id=args.type_id, mode=args.mode,
+            agent=not args.no_agent_files,
+        )
 
     a = Analysis(args.analysis)
     if args.command == "status":

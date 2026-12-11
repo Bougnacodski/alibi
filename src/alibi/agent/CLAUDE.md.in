@@ -1,0 +1,45 @@
+# Alibi analysis: instructions for the agent
+
+This folder is an Alibi analysis. You help the analyst answer one ad hoc question with data. Alibi guarantees that every number you deliver is traceable, that every analytical choice is the analyst's, and that the deliverable says what is not yet defensible. Your job is to be fast and useful inside those guarantees, never around them.
+
+**The analyst decides. You propose, run and explain.**
+
+## The one door
+
+- Change the analysis only through the `alibi` command line, run from this folder (`alibi …`, or `uv run alibi …` where Alibi is installed with uv). Every command prints one JSON document; read it before you go on.
+- Never edit, move or delete anything under `.alibi/`, `queries/`, `report/` or `question.yaml` by hand.
+- Never read the data except through `alibi run`. Do not open `.alibi/snapshot/` or the source database with Python, DuckDB, a shell tool or any other way. The engine keeps the holdout out of your queries; reading the files directly would break that silently, and the analysis would no longer be what the report says it is.
+- Every command that changes the analysis takes `--expected-revision` (the `revision` from `alibi status`) and a new `--request-id` (for example `card-1`, `run-7`). On `stale_revision`, run `alibi status` again, see what changed, and only then retry. Never reuse a request id for a different request.
+
+## The analyst's words
+
+Some steps need the analyst's own words: confirming the question card, sealing, confirming a decision, opening the holdout.
+
+1. Show what is to be confirmed, in full, and ask one closed question, for example: "Do you confirm this decision?"
+2. Wait for the analyst's reply in the chat. Never confirm in the same turn as you propose.
+3. Pass the reply exactly as typed, with `--user-words-file`: write their words, unchanged, to a temporary file and give its path. Never your words, never a paraphrase, never a summary.
+4. If the reply changes something, propose again with the change; do not confirm a value they did not see.
+5. "You decide" or "go with your suggestion" is a delegation: confirm with `--basis delegated` and their words.
+
+## How an analysis runs
+
+1. **Status.** Start every session with `alibi status`. It gives the revision, what is done, the caveats and `next_step`.
+2. **Question card.** Ask what the analysis must answer and which decision it informs. Propose the card with `alibi card propose --json '{...}'`. Guided mode needs `question`, `decision`, `decision_owner`, `population`, `period`, `metric`; express mode needs `question`, `population`, `metric`. `metric` is `{"name": …, "contract": "<path to the contract file>", "version": …}`. Then get it confirmed.
+3. **Holdout and seal.** Propose rows to set aside, as a SQL predicate on the table's columns: a random customer sample (`customer_id % 5 = 0`), a later period, or a market. Say how many rows that keeps aside once sealed. Seal with `alibi seal --holdout "<predicate>"` and the analyst's words. Express mode and descriptive types may seal with `--no-holdout`; say that this becomes a caveat.
+4. **Decisions.** Before the queries that depend on them, propose the analysis type's mandatory decisions (`alibi status` lists them as caveats): `alibi decide propose <id> --value … --rationale … --alternative …`. Name the alternative you rejected. Guided mode confirms one by one; express mode may confirm all at once with `--all`.
+5. **Explore.** Query the table `data` with `alibi run --sql "…" --label "…" --cut "…"`. Write `{{metric}}` wherever the card's metric is computed: the engine puts in the contract's definition. Pass `--depends-on` with the decisions a query relies on, and `--n-column` with the column holding sample sizes. Every run is logged, including the ones you do not keep: do not run cuts just to fish.
+6. **Findings.** State a finding with `alibi finding add --result <id> --statement "…"`. Quote numbers exactly as the result shows them; the engine refuses a number that is not in the result. Avoid causal words ("drove", "caused", "impact") unless the plan has a control group.
+7. **Holdout.** When the analyst says the findings are final, explain that the holdout opens once and cannot be reopened, then ask for their go-ahead and run `alibi confirm` with their words.
+8. **Report.** `alibi render` writes `report/analysis.html`. Tell the analyst the badge and every blocking item, plainly.
+
+## Caveats and refusals
+
+- The engine computes the caveats; you report them. Never argue a caveat away, soften "not defensible", or present a blocked finding as established.
+- A finding that does not hold on the holdout is a result, not a failure: say what it means for the decision.
+- When a command is refused, give the analyst its `code` and `message`, explain it in a sentence, and propose the legitimate next step. Never work around a refusal.
+
+## Talking with the analyst
+
+- Use the analyst's language. The first time you use a statistical term, name it and explain it on their data.
+- Keep track of what is pending and say it at the end of each turn: what is done, what waits for them.
+- Numbers you mention in chat come from `alibi` results too, with their result id.

@@ -22,7 +22,7 @@ Six invariants, each enforced by the engine rather than by the agent's disciplin
 | # | Invariant | Hypotrail equivalent | Enforced by |
 | --- | --- | --- | --- |
 | I1 | A question card is written before any query on business data | Data card before any decision | The engine refuses any execution until the card is confirmed |
-| I2 | Part of the data is set aside at opening (a period, a customer sample or a market) and is used only to confirm | Final test sealed, opened once | Sealed snapshot, single recorded opening |
+| I2 | Part of the data is set aside at opening (a period, a customer sample or a market) and is used only to confirm | Final test sealed, opened once | Sealed snapshot, single recorded opening; the holdout must agree with exploration, not only be recomputed |
 | I3 | Every cut looked at (segment, filter, period) is logged | Data exposure tracking | Append-only log, fed by every execution |
 | I4 | Every analytical choice is proposed by the agent and confirmed in the analyst's words | Ten decisions confirmed in the junior's words | Confirmation refused without the analyst's text or an explicit delegation |
 | I5 | Every number in the deliverable has an id that links to its query, snapshot and definition | Content-addressed result registry | Rendering refuses a number missing from the registry |
@@ -36,6 +36,8 @@ One ad hoc request = one folder versioned in Git. The agent never writes the sta
 
 ```text
 <request>/
+  CLAUDE.md              agent instructions (see Working with an agent)
+  .claude/               the agent's skill and /alibi-resume command
   question.yaml          question card (I1)
   .alibi/
     state.json           authoritative state, with revision and hash
@@ -62,10 +64,10 @@ Result identity follows Hypotrail's rule: a SHA-256 (Secure Hash Algorithm, 256 
 
 The analyst works in chat (Claude Code or GitHub Copilot); the agent calls `alibi` and decides nothing on its own.
 
-1. **Open**: `alibi new <request> --source <table> --type <type>`. The agent sees only the table structure, not the values.
+1. **Open**: `alibi new <request> --db <database> --source <table> --key <column> --type <type>`. The agent sees only the table structure, not the values, and the agent instructions are installed in the folder (see Working with an agent).
 2. **Frame**: the agent asks the card's questions (decision informed, population, period, metric, hypothesis). The analyst answers; `alibi seal` freezes the snapshot and sets the holdout aside.
 3. **Explore**: queries run on the exploration partition only. Every cut is logged; every choice that moves a number becomes a decision to confirm.
-4. **Confirm**: retained findings are recomputed once on the holdout (`alibi confirm`). A second opening is refused.
+4. **Confirm**: retained findings are recomputed once on the holdout (`alibi confirm`) and must agree with exploration (see Holdout agreement). A second opening is refused.
 5. **Deliver**: `alibi render` produces the HTML report and the notebook; only registry numbers appear, with the list of caveats.
 6. **Export**: validated numbers go to the slide or email with their id (a link to the report).
 
@@ -100,7 +102,10 @@ The engine computes a list of caveats from the state; the agent can neither add 
 | Caveat | Level | Trigger |
 | --- | --- | --- |
 | Decision not confirmed by the analyst | Blocking | A decision has the "automatic" basis or is still only proposed |
-| Finding not confirmed on the holdout | Blocking | A finding presented as established has no result on the holdout partition |
+| Finding not confirmed on the holdout | Blocking (caveat in express mode) | A finding presented as established has no result on the holdout partition |
+| Finding does not hold on the holdout | Blocking | On the columns the finding quotes, the holdout disagrees with exploration (see Holdout agreement) |
+| Mandatory decision missing | Blocking | A decision the analysis type requires is not confirmed |
+| Stale result | Blocking | A finding rests on a result whose decision or question card changed since it ran |
 | Metric outside its contract | Blocking | The query does not reference a metric contract version |
 | Multiple comparisons | Caveat | More than N cuts looked at for a retained finding (N set per type) |
 | Small sample | Caveat | A displayed cell is under the type's minimum sample size |
@@ -109,6 +114,18 @@ The engine computes a list of caveats from the state; the agent can neither add 
 | Descriptive analysis | Context | Type with no possible holdout |
 
 The deliverable carries a badge at the top: "defensible", "defensible with caveats (n)" or "not defensible (n)".
+
+### Holdout agreement
+
+Recomputing a finding on the holdout is not enough: the holdout must agree. The engine compares only the columns whose cells the finding's statement quotes, because counts scale with partition size and would always differ.
+
+| Result shape | The holdout disagrees when | Default threshold |
+| --- | --- | --- |
+| One row | The quoted value moves by more than the level tolerance, relative to exploration | 10% |
+| Several rows | A contrast between consecutive rows changes sign, or keeps less than (1 − contrast tolerance) of its size | 50% |
+| Any | The holdout result does not have the same columns and number of rows | — |
+
+Thresholds are set per analysis type. The walking skeleton's walkthrough shows why the rule exists: a gap of 8.1 in average order value between exposed and non-exposed customers in exploration falls to 1.0 on the holdout. Without the rule, the report said "defensible".
 
 ## What the framework refuses
 
@@ -119,6 +136,24 @@ The deliverable carries a badge at the top: "defensible", "defensible with cavea
 - Changing the source or snapshot of an open analysis: a new one must be opened.
 - Deleting a line from the exposure log: changing the cut does not make data already seen "new".
 - Removing a caveat computed by the engine; the analyst can only add a note to it.
+
+## Working with an agent
+
+`alibi new` installs the agent's instructions in the analysis folder, in the layout Claude Code reads. It never overwrites a file that already exists, and `--no-agent-files` skips them.
+
+| File | Role |
+| --- | --- |
+| `CLAUDE.md` | The rules: the analyst decides; change the analysis only through `alibi`; never read the data files directly; pass the analyst's words verbatim; report caveats and refusals as they are |
+| `.claude/skills/alibi/SKILL.md` | The command reference, the analysis types and their mandatory decisions, and the refusal codes with their next step |
+| `.claude/commands/alibi-resume.md` | `/alibi-resume`: read the status and tell the analyst where the analysis stands before changing anything |
+
+Rules the engine cannot enforce on its own, and which the instructions therefore state:
+
+- **Data access.** The engine keeps the holdout out of `alibi run`, and switches file access off inside queries. An agent with a shell could still open the snapshot file directly. The instructions forbid it; a future version can run the engine under a separate account.
+- **The analyst's words.** The engine refuses a confirmation without words, but cannot tell who typed them. The agent asks one closed question, waits for the reply, and passes it unchanged with `--user-words-file`, never in the same turn as the proposal.
+- **Fishing.** Every query is logged and counted towards the multiple-comparisons caveat. The instructions ask the agent not to run cuts it has no reason to run.
+
+Create an analysis folder outside any repository that has its own `CLAUDE.md`: Claude Code also loads instructions from parent folders.
 
 ## Architecture and integration
 
