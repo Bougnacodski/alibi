@@ -63,3 +63,7 @@ A metric contract is a YAML file wrapping an [Apache Ossie](https://github.com/a
   queries/               every SQL query run, by hash
   report/analysis.html
 ```
+
+## Licence
+
+[Apache License 2.0](LICENSE).
