@@ -1,0 +1,32 @@
+# An Alibi metric contract: Alibi's contract metadata around an Apache Ossie semantic model
+# (flat core format: name, datasets, relationships, metrics, version).
+contract:
+  version: "1.0"
+  owner: analytics
+  refresh: daily
+
+model:
+  version: "0.1.1"
+  name: shop
+  datasets:
+    - name: orders
+      source: orders
+      primary_key: [order_id]
+      fields:
+        - name: amount
+        - name: customer_id
+        - name: order_date
+  relationships: []
+  metrics:
+    - name: average_order_value
+      description: Mean order amount, staff accounts included unless the analysis excludes them.
+      expression:
+        dialects:
+          - dialect: ANSI_SQL
+            expression: AVG(amount)
+    - name: revenue
+      description: Sum of order amounts.
+      expression:
+        dialects:
+          - dialect: ANSI_SQL
+            expression: SUM(amount)
