@@ -21,6 +21,7 @@ from typing import Any
 import duckdb
 import yaml
 
+from . import agent_files
 from .errors import AlibiError
 from .store import STATE_SCHEMA, Analysis, canonical, now, sha256, sha256_file, write_atomic
 from .types import CARD_FIELDS_EXPRESS, CARD_FIELDS_GUIDED, MODES, get_type
@@ -142,7 +143,9 @@ def _metric_expression(metric: dict) -> str:
 # Commands --------------------------------------------------------------------------------
 
 
-def new(root: Path | str, *, db: str, source: str, key: str, type_id: str, mode: str = "guided") -> dict:
+def new(
+    root: Path | str, *, db: str, source: str, key: str, type_id: str, mode: str = "guided", agent: bool = True,
+) -> dict:
     analysis = Analysis(root)
     if analysis.exists():
         raise AlibiError("already_exists", f"An analysis already exists at {analysis.root}")
@@ -183,7 +186,11 @@ def new(root: Path | str, *, db: str, source: str, key: str, type_id: str, mode:
         analysis.exposure_path,
         {"time": now(), "revision": 0, "purpose": "structural_inspection", "columns": names},
     )
-    return {"schema": "alibi.created/1", "ok": True, "path": str(analysis.root), "structure": state["structure"]}
+    installed = agent_files.install(analysis.root) if agent else []
+    return {
+        "schema": "alibi.created/1", "ok": True, "path": str(analysis.root),
+        "structure": state["structure"], "agent_files": installed,
+    }
 
 
 def card_propose(analysis: Analysis, fields: dict, **req) -> dict:
