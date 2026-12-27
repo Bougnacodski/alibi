@@ -15,7 +15,7 @@ import tempfile
 from pathlib import Path
 from typing import Any, Callable
 
-from .errors import AlibiError
+from .errors import AlibiError, AlibiFailure
 
 STATE_SCHEMA = "alibi.state/1"
 DIR = ".alibi"
@@ -178,9 +178,18 @@ class Analysis:
         expected_revision: int | None,
         action: str,
         params: dict,
-        apply: Callable[[dict], dict],
+        apply: Callable[..., dict],
+        checkpoint: bool = False,
     ) -> dict:
-        """Apply one request under the lock. `apply` edits the state and returns the receipt."""
+        """Apply one request under the lock. `apply` edits the state and returns the receipt.
+
+        With `checkpoint=True`, `apply(state, checkpoint)` may call `checkpoint(interrupted)` once,
+        after its last guard: the state is saved with a new revision before `apply` goes on, so
+        evidence it then records (a holdout opening) cannot be undone. From then on the request
+        cannot be refused: an exception still saves the state as `apply` left it and is raised as
+        an `AlibiFailure`. `interrupted` is the failure a replay raises if the process dies before
+        the end.
+        """
         if not request_id:
             raise AlibiError("invalid_arguments", "--request-id is required on every mutation")
         if expected_revision is None:
@@ -195,6 +204,8 @@ class Analysis:
                         "idempotency_conflict",
                         f"Request id {request_id} was already used for a different request",
                     )
+                if "failure" in known:
+                    raise AlibiFailure.from_payload(known["failure"], replayed=True)
                 return {**known["receipt"], "replayed": True}
             if expected_revision != state["revision"]:
                 raise AlibiError(
@@ -202,7 +213,29 @@ class Analysis:
                     f"Expected revision {expected_revision}, the analysis is at {state['revision']}",
                     current_revision=state["revision"],
                 )
-            receipt = apply(state)
+            saved = False
+
+            def save_checkpoint(interrupted: AlibiFailure) -> None:
+                nonlocal saved
+                if saved:
+                    raise RuntimeError("checkpoint() may be called once per mutation")
+                state["revision"] += 1
+                state["requests"][request_id] = {"hash": request_hash, "failure": interrupted.payload()}
+                self.save(state)
+                saved = True
+
+            try:
+                receipt = apply(state, save_checkpoint) if checkpoint else apply(state)
+            except Exception as exc:
+                if not saved:
+                    raise
+                failure = exc if isinstance(exc, AlibiFailure) else AlibiFailure(
+                    "failed_after_checkpoint", f"The request failed after changing the analysis: {exc!r}"
+                )
+                state["revision"] += 1
+                state["requests"][request_id] = {"hash": request_hash, "failure": failure.payload()}
+                self.save(state)
+                raise failure from exc
             state["revision"] += 1
             receipt = {**receipt, "action": action, "revision": state["revision"], "replayed": False}
             state["requests"][request_id] = {"hash": request_hash, "receipt": receipt}

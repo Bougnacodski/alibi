@@ -67,7 +67,7 @@ The analyst works in chat (Claude Code or GitHub Copilot); the agent calls `alib
 1. **Open**: `alibi new <request> --db <database> --source <table> --key <column> --type <type>`. The agent sees only the table structure, not the values, and the agent instructions are installed in the folder (see Working with an agent).
 2. **Frame**: the agent asks the card's questions (decision informed, population, period, metric, hypothesis). The analyst answers; `alibi seal` freezes the snapshot and sets the holdout aside.
 3. **Explore**: queries run on the exploration partition only. Every cut is logged; every choice that moves a number becomes a decision to confirm.
-4. **Confirm**: retained findings are recomputed once on the holdout (`alibi confirm`) and must agree with exploration (see Holdout agreement). A second opening is refused.
+4. **Confirm**: retained findings are recomputed once on the holdout (`alibi confirm`) and must agree with exploration (see Holdout agreement). The opening is recorded before the first holdout row is read. A second opening is refused, even if the recomputation failed or was interrupted: a finding left without a holdout result stays blocked.
 5. **Deliver**: `alibi render` produces the HTML report and the notebook; only registry numbers appear, with the list of caveats.
 6. **Export**: validated numbers go to the slide or email with their id (a link to the report).
 
@@ -104,6 +104,7 @@ The engine computes a list of caveats from the state; the agent can neither add 
 | Decision not confirmed by the analyst | Blocking | A decision has the "automatic" basis or is still only proposed |
 | Finding not confirmed on the holdout | Blocking (caveat in express mode) | A finding presented as established has no result on the holdout partition |
 | Finding does not hold on the holdout | Blocking | On the columns the finding quotes, the holdout disagrees with exploration (see Holdout agreement) |
+| Holdout recomputation failed | Blocking (every mode) | The holdout was opened for a finding, but its recomputation failed or was interrupted; it cannot be confirmed any more |
 | Mandatory decision missing | Blocking | A decision the analysis type requires is not confirmed |
 | Stale result | Blocking | A finding rests on a result whose decision or question card changed since it ran |
 | Metric outside its contract | Blocking | The query does not reference a metric contract version |
@@ -159,7 +160,7 @@ Create an analysis folder outside any repository that has its own `CLAUDE.md`: C
 
 ![Target architecture: agent, CLI, engine, state](architecture.png)
 
-The agent has a single door: the `alibi` CLI, which applies every write under a lock, with the expected revision and a request id (a replayed request is not applied twice). The engine reads the data platform and the metric contracts read-only, writes the state, and rendering draws only on the registry.
+The agent has a single door: the `alibi` CLI, which applies every write under a lock, with the expected revision and a request id (a replayed request is not applied twice). A refusal changes nothing (exit code 2). A failure is reported only after the analysis changed, and is recorded (exit code 3): replaying the request returns the same failure. Evidence (the exposure log, the holdout opening) is written when the act happens and never undone; the log may over-report, never under-report. The engine reads the data platform and the metric contracts read-only, writes the state, and rendering draws only on the registry.
 
 - **Data platform**: the snapshot relies on a table version from a table format with time travel, such as Delta Lake or Apache Iceberg (or on a copy of the extract if retention is too short); the holdout is a filter recorded on that snapshot.
 - **Metric contracts**: the question card points to a contract and its version; the executor injects the contract's definition instead of letting the agent recode it. Candidate format: an Apache Ossie model, imported from the existing BI semantic layer with one of the [Ossie converters](https://github.com/apache/ossie-converters) (for example the [Microsoft converter](https://github.com/apache/ossie-converters/tree/main/microsoft) with `ossie-microsoft import --strict --report`), wrapped in an in-house contract (version, owner, tests, refresh frequency).

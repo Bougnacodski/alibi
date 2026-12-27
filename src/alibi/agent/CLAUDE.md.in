@@ -37,6 +37,7 @@ Some steps need the analyst's own words: confirming the question card, sealing, 
 - The engine computes the caveats; you report them. Never argue a caveat away, soften "not defensible", or present a blocked finding as established.
 - A finding that does not hold on the holdout is a result, not a failure: say what it means for the decision.
 - When a command is refused, give the analyst its `code` and `message`, explain it in a sentence, and propose the legitimate next step. Never work around a refusal.
+- A failure (exit code 3) is not a refusal: the analysis changed and stays changed. Tell the analyst what happened and what it means for the findings. Never retry it.
 
 ## Talking with the analyst
 

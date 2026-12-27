@@ -11,7 +11,7 @@ import sys
 from pathlib import Path
 
 from . import engine, render
-from .errors import AlibiError
+from .errors import AlibiError, AlibiFailure
 from .store import Analysis
 
 
@@ -170,6 +170,8 @@ def main(argv: list[str] | None = None) -> int:
         out, code = dispatch(args), 0
     except AlibiError as err:
         out, code = err.payload(), 2
+    except AlibiFailure as err:
+        out, code = err.payload(), 3
     except Exception as exc:  # noqa: BLE001 - the contract is one JSON document, always
         out, code = {"schema": "alibi.error/1", "ok": False, "code": "internal_error", "message": repr(exc), "details": {}}, 1
     sys.stdout.write(json.dumps(out, ensure_ascii=False, indent=2) + "\n")
