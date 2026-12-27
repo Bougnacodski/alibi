@@ -22,7 +22,7 @@ import duckdb
 import yaml
 
 from . import agent_files
-from .errors import AlibiError
+from .errors import AlibiError, AlibiFailure
 from .store import STATE_SCHEMA, Analysis, canonical, now, sha256, sha256_file, write_atomic
 from .types import CARD_FIELDS_EXPRESS, CARD_FIELDS_GUIDED, MODES, get_type
 
@@ -336,19 +336,25 @@ def _execute(analysis: Analysis, state: dict, final_sql: str, partition: str) ->
     return columns, [[_json_safe(v) for v in r] for r in rows], n_rows
 
 
+def _identity(state: dict, final_sql: str, partition: str) -> dict:
+    return {
+        "query_sha256": sha256(final_sql.encode("utf-8")),
+        "snapshot_sha256": state["snapshot"]["sha256"],
+        "partition": partition,
+        "holdout_predicate": state["holdout"].get("predicate"),
+    }
+
+
+def _result_id(identity: dict) -> str:
+    return "R" + sha256(canonical(identity))[:12]
+
+
 def _register(
     analysis: Analysis, state: dict, *, final_sql: str, template: str, metric: dict | None,
     partition: str, columns: list[str], values: list[list], n_rows: int,
 ) -> dict:
-    snap = state["snapshot"]
-    query_sha = sha256(final_sql.encode("utf-8"))
-    identity = {
-        "query_sha256": query_sha,
-        "snapshot_sha256": snap["sha256"],
-        "partition": partition,
-        "holdout_predicate": state["holdout"].get("predicate"),
-    }
-    result_id = "R" + sha256(canonical(identity))[:12]
+    identity = _identity(state, final_sql, partition)
+    result_id = _result_id(identity)
     payload = {"columns": columns, "rows": values}
     record = {
         "schema": "alibi.result/1",
@@ -365,7 +371,7 @@ def _register(
         "created_revision": state["revision"] + 1,
     }
     analysis.put_result(record)
-    write_atomic(analysis.queries_dir / f"{query_sha[:12]}.sql", (final_sql.strip() + "\n").encode("utf-8"))
+    write_atomic(analysis.queries_dir / f"{identity['query_sha256'][:12]}.sql", (final_sql.strip() + "\n").encode("utf-8"))
     return record
 
 
@@ -597,10 +603,14 @@ def finding_withdraw(analysis: Analysis, finding_id: str, **req) -> dict:
 
 
 def confirm_on_holdout(analysis: Analysis, *, user_words: str, **req) -> dict:
-    """Open the holdout once and recompute every current finding on it (I2)."""
+    """Open the holdout once and recompute every current finding on it (I2).
+
+    The opening is saved before the first holdout read. A recomputation that fails afterwards is
+    a failure, not a refusal: the holdout stays opened and the findings left are never recomputed.
+    """
     words = _require_words(user_words)
 
-    def apply(state: dict) -> dict:
+    def apply(state: dict, checkpoint) -> dict:
         status = state["holdout"]["status"]
         if status == "opened":
             raise AlibiError("holdout_already_opened", "The holdout has already been opened once")
@@ -611,29 +621,52 @@ def confirm_on_holdout(analysis: Analysis, *, user_words: str, **req) -> dict:
         stale = [f for f, e in state["findings"].items() if state["results"][e["result_id"]]["stale"]]
         if stale:
             raise AlibiError("stale_result", "Some findings rest on stale results", findings=stale)
+        sources = {fid: analysis.get_result(f["result_id"]) for fid, f in state["findings"].items()}
+        recomputation = {"status": "started", "findings": list(sources)}
+        state["holdout"].update({
+            "status": "opened", "opened_at": now(), "opened_in_analyst_words": words,
+            "recomputation": recomputation,
+        })
+        checkpoint(AlibiFailure(
+            "holdout_recomputation_failed",
+            "The recomputation on the holdout was interrupted. The holdout is opened and cannot be opened again",
+            status="interrupted",
+        ))
         confirmed = {}
-        for fid, finding in state["findings"].items():
-            source = analysis.get_result(finding["result_id"])
-            columns, values, n_rows = _execute(analysis, state, source["query"], "holdout")
-            record = _register(
+        for fid, source in sources.items():
+            finding = state["findings"][fid]
+            try:
+                columns, values, n_rows = _execute(analysis, state, source["query"], "holdout")
+            except Exception as exc:
+                cause = exc.code if isinstance(exc, AlibiError) else "internal_error"
+                recomputation.update({"status": "failed", "finding": fid, "code": cause})
+                raise AlibiFailure(
+                    "holdout_recomputation_failed",
+                    f"{fid} could not be recomputed on the holdout ({cause}). "
+                    "The holdout is opened and cannot be opened again",
+                    status="failed", finding=fid, cause=cause, confirmed=confirmed,
+                ) from exc
+            analysis.append(
+                analysis.exposure_path,
+                {
+                    "time": now(), "revision": state["revision"] + 1, "purpose": "holdout_confirmation",
+                    "partition": "holdout", "result_id": _result_id(_identity(state, source["query"], "holdout")),
+                    "finding": fid, "rows": n_rows,
+                },
+            )
+            rid = _register(
                 analysis, state, final_sql=source["query"], template=source["query_template"],
                 metric=source["metric"], partition="holdout", columns=columns, values=values, n_rows=n_rows,
-            )
-            rid = record["result_id"]
+            )["result_id"]
             src_entry = state["results"][finding["result_id"]]
             state["results"][rid] = {
                 **src_entry, "label": f"{src_entry['label']} (holdout)", "partition": "holdout",
             }
             finding["holdout_result_id"] = rid
             confirmed[fid] = rid
-            analysis.append(
-                analysis.exposure_path,
-                {
-                    "time": now(), "revision": state["revision"] + 1, "purpose": "holdout_confirmation",
-                    "partition": "holdout", "result_id": rid, "finding": fid, "rows": n_rows,
-                },
-            )
-        state["holdout"].update({"status": "opened", "opened_at": now(), "opened_in_analyst_words": words})
+        recomputation["status"] = "complete"
         return {"confirmed": confirmed}
 
-    return analysis.mutate(action="confirm", params={"user_words": words}, apply=apply, **req)
+    return analysis.mutate(
+        action="confirm", params={"user_words": words}, apply=apply, checkpoint=True, **req
+    )

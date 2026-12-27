@@ -5,7 +5,7 @@ description: Run an Alibi ad hoc analysis in this folder with the alibi command 
 
 # Alibi command reference
 
-Run from the analysis folder. Every command prints one JSON document: `ok`, then the receipt or `code` and `message`. Exit code 2 is a refusal that changed nothing.
+Run from the analysis folder. Every command prints one JSON document: `ok`, then the receipt or `code` and `message`. Exit code 2 is a refusal that changed nothing. Exit code 3 is a failure that changed the analysis: report it as it is, never retry it.
 
 Commands that change the analysis also take `--expected-revision N --request-id ID`; get `N` from `alibi status`.
 
@@ -46,5 +46,11 @@ Commands that change the analysis also take `--expected-revision N --request-id 
 | `stale_result` | The result predates a changed decision or card | Rerun the query |
 | `holdout_already_opened` | The holdout opens once | Report with what you have |
 | `query_failed` | SQL error, or an attempt to read files | Fix the SQL; query only `data` |
+
+## Failure codes (exit code 3)
+
+| Code | Meaning | Next step |
+| --- | --- | --- |
+| `holdout_recomputation_failed` | The holdout was opened, but a finding could not be recomputed on it. It is opened for good | Tell the analyst which finding stays unconfirmed; report with what you have |
 
 The rules for working with the analyst are in `CLAUDE.md` at the root of the analysis folder.

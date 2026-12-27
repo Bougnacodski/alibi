@@ -9,7 +9,7 @@ import pytest
 
 from alibi import caveats, engine, render
 from alibi.cli import main
-from alibi.errors import AlibiError
+from alibi.errors import AlibiError, AlibiFailure
 
 from .conftest import GROUP_SQL, Driver
 
@@ -63,6 +63,100 @@ def test_holdout_opened_once(make):
     d.finding_add(result_id=res["result_id"], statement="B averages 113.0 against 103.0 for A.")
     d.confirm_on_holdout(user_words="Final, open it.")
     assert code_of(d.confirm_on_holdout, user_words="Again please.") == "holdout_already_opened"
+
+
+FAILS_ON_HOLDOUT_SQL = "SELECT CASE WHEN count(*) = 80 THEN error('holdout only') ELSE count(*) END AS n FROM data"
+
+
+def add_finding_failing_on_holdout(d: Driver) -> None:
+    res = d.run(sql=GROUP_SQL, label="by group")
+    d.finding_add(result_id=res["result_id"], statement="B averages 113.0 against 103.0 for A.")
+    res = d.run(sql=FAILS_ON_HOLDOUT_SQL, label="count")
+    d.finding_add(result_id=res["result_id"], statement="There are 320 sales.")
+
+
+def test_a_failed_opening_still_opens_the_holdout(make):
+    d = make()
+    add_finding_failing_on_holdout(d)
+    with pytest.raises(AlibiFailure) as exc:
+        d.confirm_on_holdout(user_words="Final, open it.")
+    assert exc.value.code == "holdout_recomputation_failed"
+    assert exc.value.details["finding"] == "F2" and exc.value.details["cause"] == "query_failed"
+    assert code_of(d.confirm_on_holdout, user_words="Again please.") == "holdout_already_opened"
+
+
+def test_a_failed_opening_keeps_what_succeeded(make):
+    d = make()
+    add_finding_failing_on_holdout(d)
+    rev = d.a.load()["revision"]
+    with pytest.raises(AlibiFailure):
+        engine.confirm_on_holdout(d.a, user_words="Final, open it.", request_id="c1", expected_revision=rev)
+    state = d.a.load()
+    assert state["revision"] == rev + 2
+    assert state["holdout"]["recomputation"] == {"status": "failed", "findings": ["F1", "F2"], "finding": "F2", "code": "query_failed"}
+    assert state["findings"]["F1"]["holdout_result_id"] and state["findings"]["F2"]["holdout_result_id"] is None
+    looks = [r["finding"] for r in d.a.read_jsonl(d.a.exposure_path) if r["purpose"] == "holdout_confirmation"]
+    assert looks == ["F1"]
+    with pytest.raises(AlibiFailure) as replay:
+        engine.confirm_on_holdout(d.a, user_words="Final, open it.", request_id="c1", expected_revision=rev)
+    assert replay.value.details["replayed"] and replay.value.details["finding"] == "F2"
+    assert d.a.load()["revision"] == rev + 2
+
+
+class Crash(BaseException):
+    """The process dies: nothing after it runs."""
+
+
+def test_an_interrupted_opening_is_never_run_again(make, monkeypatch):
+    d = make()
+    add_finding_failing_on_holdout(d)
+    rev = d.a.load()["revision"]
+
+    def crash(*args, **kw):
+        raise Crash
+
+    with monkeypatch.context() as m:
+        m.setattr(engine, "_execute", crash)
+        with pytest.raises(Crash):
+            engine.confirm_on_holdout(d.a, user_words="Final, open it.", request_id="c1", expected_revision=rev)
+    state = d.a.load()
+    assert state["revision"] == rev + 1
+    assert state["holdout"]["status"] == "opened" and state["holdout"]["recomputation"]["status"] == "started"
+    with pytest.raises(AlibiFailure) as replay:
+        engine.confirm_on_holdout(d.a, user_words="Final, open it.", request_id="c1", expected_revision=rev)
+    assert replay.value.details["status"] == "interrupted"
+    assert code_of(d.confirm_on_holdout, user_words="Again please.") == "holdout_already_opened"
+    assert {i["id"] for i in caveats.compute(d.a, d.a.load())["items"]} >= {"holdout_recomputation_failed"}
+
+
+def test_a_failed_recomputation_blocks_in_express(make):
+    d = make(mode="express")
+    add_finding_failing_on_holdout(d)
+    with pytest.raises(AlibiFailure):
+        d.confirm_on_holdout(user_words="Final, open it.")
+    found = {(i["id"], i["about"]): i["level"] for i in caveats.compute(d.a, d.a.load())["items"]}
+    assert found[("holdout_recomputation_failed", "F2")] == "blocking"
+    assert ("finding_not_confirmed", "F2") not in found
+
+
+def test_a_successful_opening_takes_two_revisions(make):
+    d = make()
+    res = d.run(sql=GROUP_SQL, label="by group")
+    d.finding_add(result_id=res["result_id"], statement="B averages 113.0 against 103.0 for A.")
+    rev = d.a.load()["revision"]
+    out = d.confirm_on_holdout(user_words="Final, open it.")
+    assert out["revision"] == rev + 2 == d.a.load()["revision"]
+    assert d.a.load()["holdout"]["recomputation"]["status"] == "complete"
+
+
+def test_a_failure_exits_with_code_3(make, capsys):
+    d = make()
+    add_finding_failing_on_holdout(d)
+    rev = str(d.a.load()["revision"])
+    assert main(["confirm", "--analysis", str(d.a.root), "--request-id", "c1", "--expected-revision", rev,
+                 "--user-words", "Final, open it."]) == 3
+    out = json.loads(capsys.readouterr().out)
+    assert out["schema"] == "alibi.failure/1" and out["code"] == "holdout_recomputation_failed"
 
 
 def test_queries_cannot_read_the_snapshot_file(make):

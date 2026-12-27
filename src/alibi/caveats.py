@@ -58,6 +58,16 @@ def holdout_disagreement(analysis: Analysis, finding: dict, atype) -> str | None
     return None
 
 
+def _recomputation_message(fid: str, recomputation: dict) -> str:
+    if recomputation["status"] == "started":
+        why = "the recomputation was interrupted"
+    elif recomputation["finding"] == fid:
+        why = f"its recomputation failed ({recomputation['code']})"
+    else:
+        why = f"the recomputation stopped at {recomputation['finding']}"
+    return f"The holdout was opened for {fid}, but {why}: it can no longer be confirmed."
+
+
 def compute(analysis: Analysis, state: dict) -> dict:
     atype = get_type(state["type"])
     guided = state["mode"] == "guided"
@@ -84,6 +94,7 @@ def compute(analysis: Analysis, state: dict) -> dict:
         1 for r in analysis.read_jsonl(analysis.exposure_path) if r.get("purpose") == "exploration_query"
     )
     holdout = state["holdout"]["status"]
+    recomputation = state["holdout"].get("recomputation") or {}
 
     if not state["findings"]:
         items.append(_item("no_findings", CONTEXT, "No finding has been recorded yet."))
@@ -100,6 +111,8 @@ def compute(analysis: Analysis, state: dict) -> dict:
             items.append(_item("descriptive_analysis", CONTEXT, f"{fid} is descriptive: no holdout is possible for this type.", fid))
         elif holdout == "absent":
             items.append(_item("no_holdout", CAVEAT, f"{fid} cannot be confirmed: the analysis was sealed without a holdout.", fid))
+        elif f["holdout_result_id"] is None and fid in recomputation.get("findings", []):
+            items.append(_item("holdout_recomputation_failed", BLOCKING, _recomputation_message(fid, recomputation), fid))
         elif f["holdout_result_id"] is None:
             items.append(
                 _item(
