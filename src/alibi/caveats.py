@@ -5,7 +5,7 @@ from __future__ import annotations
 import datetime as dt
 import re
 
-from .store import Analysis
+from .store import EXPLORATION_QUERY, Analysis
 from .types import get_type
 
 BLOCKING, CAVEAT, CONTEXT = "blocking", "caveat", "context"
@@ -90,9 +90,7 @@ def compute(analysis: Analysis, state: dict) -> dict:
                 _item("mandatory_decision_missing", BLOCKING, f"Mandatory decision '{d}' for {atype.label} is not confirmed.", d)
             )
 
-    exploration_looks = sum(
-        1 for r in analysis.read_jsonl(analysis.exposure_path) if r.get("purpose") == "exploration_query"
-    )
+    exploration_looks = len(analysis.exposure(EXPLORATION_QUERY))
     holdout = state["holdout"]["status"]
     recomputation = state["holdout"].get("recomputation") or {}
 

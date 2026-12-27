@@ -23,7 +23,10 @@ import yaml
 
 from . import agent_files
 from .errors import AlibiError, AlibiFailure
-from .store import STATE_SCHEMA, Analysis, canonical, now, sha256, sha256_file, write_atomic
+from .store import (
+    EXPLORATION_QUERY, HOLDOUT_CONFIRMATION, STATE_SCHEMA, STRUCTURAL_INSPECTION, Analysis, Mutation,
+    canonical, now, sha256, sha256_file,
+)
 from .types import CARD_FIELDS_EXPRESS, CARD_FIELDS_GUIDED, MODES, get_type
 
 METRIC_PLACEHOLDER = "{{metric}}"
@@ -63,17 +66,6 @@ def _json_safe(value: Any) -> Any:
 
 def _sql_literal_path(path: Path) -> str:
     return str(path).replace("'", "''")
-
-
-def _write_card_mirror(analysis: Analysis, state: dict) -> None:
-    card = state["card"]
-    body = {"status": card["status"], **card["fields"]}
-    if card.get("user_words"):
-        body["confirmed_in_analyst_words"] = card["user_words"]
-    write_atomic(
-        analysis.root / "question.yaml",
-        yaml.safe_dump(body, sort_keys=False, allow_unicode=True).encode("utf-8"),
-    )
 
 
 def _mark_stale(state: dict, result_ids: list[str], reason: str) -> list[str]:
@@ -182,10 +174,7 @@ def new(
         "requests": {},
     }
     analysis.create(state)
-    analysis.append(
-        analysis.exposure_path,
-        {"time": now(), "revision": 0, "purpose": "structural_inspection", "columns": names},
-    )
+    analysis.record_exposure(STRUCTURAL_INSPECTION, revision=0, columns=names)
     installed = agent_files.install(analysis.root) if agent else []
     return {
         "schema": "alibi.created/1", "ok": True, "path": str(analysis.root),
@@ -197,13 +186,12 @@ def card_propose(analysis: Analysis, fields: dict, **req) -> dict:
     if not isinstance(fields, dict) or not fields:
         raise AlibiError("invalid_arguments", "Card fields must be a non-empty JSON object")
 
-    def apply(state: dict) -> dict:
+    def apply(state: dict, folder: Mutation) -> dict:
         was_confirmed = state["card"]["status"] == "confirmed"
         state["card"] = {"status": "proposed", "fields": fields, "user_words": None}
         stale = []
         if was_confirmed:
             stale = _mark_stale(state, list(state["results"]), "question card changed")
-        _write_card_mirror(analysis, state)
         return {"card": "proposed", "stale_results": stale}
 
     return analysis.mutate(action="card.propose", params={"fields": fields}, apply=apply, **req)
@@ -212,7 +200,7 @@ def card_propose(analysis: Analysis, fields: dict, **req) -> dict:
 def card_confirm(analysis: Analysis, user_words: str, **req) -> dict:
     words = _require_words(user_words)
 
-    def apply(state: dict) -> dict:
+    def apply(state: dict, folder: Mutation) -> dict:
         card = state["card"]
         if card["status"] != "proposed":
             raise AlibiError("nothing_to_confirm", "There is no proposed question card to confirm")
@@ -223,7 +211,6 @@ def card_confirm(analysis: Analysis, user_words: str, **req) -> dict:
         card["status"] = "confirmed"
         card["user_words"] = words
         card["confirmed_at"] = now()
-        _write_card_mirror(analysis, state)
         return {"card": "confirmed"}
 
     return analysis.mutate(action="card.confirm", params={"user_words": words}, apply=apply, **req)
@@ -233,7 +220,7 @@ def seal(analysis: Analysis, *, holdout: str | None, user_words: str, **req) -> 
     """Freeze the snapshot and set the holdout aside (I2). `holdout` is a SQL predicate."""
     words = _require_words(user_words)
 
-    def apply(state: dict) -> dict:
+    def apply(state: dict, folder: Mutation) -> dict:
         if state["card"]["status"] != "confirmed":
             raise AlibiError("card_not_confirmed", "Confirm the question card before sealing")
         if state["snapshot"] is not None:
@@ -350,7 +337,7 @@ def _result_id(identity: dict) -> str:
 
 
 def _register(
-    analysis: Analysis, state: dict, *, final_sql: str, template: str, metric: dict | None,
+    folder: Mutation, state: dict, *, final_sql: str, template: str, metric: dict | None,
     partition: str, columns: list[str], values: list[list], n_rows: int,
 ) -> dict:
     identity = _identity(state, final_sql, partition)
@@ -370,8 +357,8 @@ def _register(
         "created": now(),
         "created_revision": state["revision"] + 1,
     }
-    analysis.put_result(record)
-    write_atomic(analysis.queries_dir / f"{identity['query_sha256'][:12]}.sql", (final_sql.strip() + "\n").encode("utf-8"))
+    folder.put_result(record)
+    folder.write_query(final_sql)
     return record
 
 
@@ -383,7 +370,7 @@ def run(
     depends_on = depends_on or []
     params = {"sql": sql, "label": label, "cut": cut, "depends_on": depends_on, "n_column": n_column}
 
-    def apply(state: dict) -> dict:
+    def apply(state: dict, folder: Mutation) -> dict:
         if state["card"]["status"] != "confirmed":
             raise AlibiError("card_not_confirmed", "Confirm the question card before querying business data")
         if state["snapshot"] is None:
@@ -405,7 +392,7 @@ def run(
             counts = [r[idx] for r in values if isinstance(r[idx], (int, float))]
             n_min = min(counts) if counts else None
         record = _register(
-            analysis, state, final_sql=final_sql, template=sql, metric=metric,
+            folder, state, final_sql=final_sql, template=sql, metric=metric,
             partition="exploration", columns=columns, values=values, n_rows=n_rows,
         )
         rid = record["result_id"]
@@ -418,12 +405,8 @@ def run(
             "n_min": n_min,
             "stale": False,
         }
-        analysis.append(
-            analysis.exposure_path,
-            {
-                "time": now(), "revision": state["revision"] + 1, "purpose": "exploration_query",
-                "partition": "exploration", "result_id": rid, "label": label, "cut": cut, "rows": n_rows,
-            },
+        folder.record_exposure(
+            EXPLORATION_QUERY, partition="exploration", result_id=rid, label=label, cut=cut, rows=n_rows,
         )
         return {"result_id": rid, "columns": columns, "rows": values[:20], "row_count": len(values)}
 
@@ -438,14 +421,14 @@ def decide_propose(
         raise AlibiError("invalid_arguments", "Decision ids are snake_case, for example attribution_window")
     params = {"decision": decision_id, "value": value, "rationale": rationale, "alternative": alternative}
 
-    def apply(state: dict) -> dict:
+    def apply(state: dict, folder: Mutation) -> dict:
         proposal_id = _next_id(state, "P")
         entry = state["decisions"].setdefault(decision_id, {"confirmed": None, "proposal": None})
         entry["proposal"] = {
             "proposal_id": proposal_id, "value": value, "rationale": rationale,
             "alternative": alternative, "proposed_at": now(),
         }
-        analysis.append(analysis.decisions_log_path, {"event": "proposed", "decision": decision_id, **entry["proposal"]})
+        folder.log_decision("proposed", decision_id, **entry["proposal"])
         return {"decision": decision_id, "proposal_id": proposal_id}
 
     return analysis.mutate(action="decide.propose", params=params, apply=apply, **req)
@@ -460,7 +443,7 @@ def decide_confirm(
         raise AlibiError("invalid_arguments", "Basis is explicit or delegated")
     params = {"decisions": decision_ids, "all": all_pending, "user_words": words, "basis": basis}
 
-    def apply(state: dict) -> dict:
+    def apply(state: dict, folder: Mutation) -> dict:
         pending = [d for d, e in state["decisions"].items() if e["proposal"]]
         if all_pending:
             if state["mode"] == "guided":
@@ -488,24 +471,18 @@ def decide_confirm(
             if previous is not None and previous["value"] != prop["value"]:
                 dependents = [r for r, e in state["results"].items() if d in e["depends_on"]]
                 stale += _mark_stale(state, dependents, f"decision {d} changed")
-            analysis.append(
-                analysis.decisions_log_path,
-                {"event": "confirmed", "decision": d, **entry["confirmed"]},
-            )
+            folder.log_decision("confirmed", d, **entry["confirmed"])
         return {"confirmed": targets, "stale_results": stale}
 
     return analysis.mutate(action="decide.confirm", params=params, apply=apply, **req)
 
 
 def decide_withdraw(analysis: Analysis, decision_id: str, **req) -> dict:
-    def apply(state: dict) -> dict:
+    def apply(state: dict, folder: Mutation) -> dict:
         entry = state["decisions"].get(decision_id)
         if not entry or not entry["proposal"]:
             raise AlibiError("nothing_to_withdraw", f"Decision {decision_id} has no proposal")
-        analysis.append(
-            analysis.decisions_log_path,
-            {"event": "withdrawn", "decision": decision_id, "proposal_id": entry["proposal"]["proposal_id"]},
-        )
+        folder.log_decision("withdrawn", decision_id, proposal_id=entry["proposal"]["proposal_id"])
         entry["proposal"] = None
         if entry["confirmed"] is None:
             del state["decisions"][decision_id]
@@ -566,7 +543,7 @@ def quoted_columns(statement: str, values: dict) -> list[str]:
 def finding_add(analysis: Analysis, *, result_id: str, statement: str, **req) -> dict:
     params = {"result_id": result_id, "statement": statement}
 
-    def apply(state: dict) -> dict:
+    def apply(state: dict, folder: Mutation) -> dict:
         entry = state["results"].get(result_id)
         if entry is None:
             raise AlibiError("unknown_result", f"No result {result_id}", result_id=result_id)
@@ -593,7 +570,7 @@ def finding_add(analysis: Analysis, *, result_id: str, statement: str, **req) ->
 
 
 def finding_withdraw(analysis: Analysis, finding_id: str, **req) -> dict:
-    def apply(state: dict) -> dict:
+    def apply(state: dict, folder: Mutation) -> dict:
         if finding_id not in state["findings"]:
             raise AlibiError("unknown_finding", f"No finding {finding_id}")
         del state["findings"][finding_id]
@@ -610,7 +587,7 @@ def confirm_on_holdout(analysis: Analysis, *, user_words: str, **req) -> dict:
     """
     words = _require_words(user_words)
 
-    def apply(state: dict, checkpoint) -> dict:
+    def apply(state: dict, folder: Mutation) -> dict:
         status = state["holdout"]["status"]
         if status == "opened":
             raise AlibiError("holdout_already_opened", "The holdout has already been opened once")
@@ -627,7 +604,7 @@ def confirm_on_holdout(analysis: Analysis, *, user_words: str, **req) -> dict:
             "status": "opened", "opened_at": now(), "opened_in_analyst_words": words,
             "recomputation": recomputation,
         })
-        checkpoint(AlibiFailure(
+        folder.checkpoint(AlibiFailure(
             "holdout_recomputation_failed",
             "The recomputation on the holdout was interrupted. The holdout is opened and cannot be opened again",
             status="interrupted",
@@ -646,16 +623,12 @@ def confirm_on_holdout(analysis: Analysis, *, user_words: str, **req) -> dict:
                     "The holdout is opened and cannot be opened again",
                     status="failed", finding=fid, cause=cause, confirmed=confirmed,
                 ) from exc
-            analysis.append(
-                analysis.exposure_path,
-                {
-                    "time": now(), "revision": state["revision"] + 1, "purpose": "holdout_confirmation",
-                    "partition": "holdout", "result_id": _result_id(_identity(state, source["query"], "holdout")),
-                    "finding": fid, "rows": n_rows,
-                },
+            folder.record_exposure(
+                HOLDOUT_CONFIRMATION, partition="holdout",
+                result_id=_result_id(_identity(state, source["query"], "holdout")), finding=fid, rows=n_rows,
             )
             rid = _register(
-                analysis, state, final_sql=source["query"], template=source["query_template"],
+                folder, state, final_sql=source["query"], template=source["query_template"],
                 metric=source["metric"], partition="holdout", columns=columns, values=values, n_rows=n_rows,
             )["result_id"]
             src_entry = state["results"][finding["result_id"]]
@@ -667,6 +640,4 @@ def confirm_on_holdout(analysis: Analysis, *, user_words: str, **req) -> dict:
         recomputation["status"] = "complete"
         return {"confirmed": confirmed}
 
-    return analysis.mutate(
-        action="confirm", params={"user_words": words}, apply=apply, checkpoint=True, **req
-    )
+    return analysis.mutate(action="confirm", params={"user_words": words}, apply=apply, **req)

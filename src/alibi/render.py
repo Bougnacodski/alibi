@@ -6,7 +6,7 @@ import html
 from collections import Counter
 
 from . import caveats as caveats_mod
-from .store import Analysis, now, write_atomic
+from .store import EXPLORATION_QUERY, HOLDOUT_CONFIRMATION, Analysis, now
 
 CSS = """
 body{font-family:system-ui,-apple-system,Segoe UI,sans-serif;max-width:920px;margin:2rem auto;padding:0 1rem;color:#1d1d1f;line-height:1.5}
@@ -116,17 +116,16 @@ def render(analysis: Analysis) -> dict:
     else:
         parts.append("<p>No decision recorded.</p>")
 
-    exposure = analysis.read_jsonl(analysis.exposure_path)
-    counts = Counter(r.get("purpose") for r in exposure)
+    counts = Counter(r["purpose"] for r in analysis.exposure())
     parts.append("<h2>Data looked at</h2>")
     parts.append(
-        f"<p>{counts.get('exploration_query', 0)} exploration queries, "
-        f"{counts.get('holdout_confirmation', 0)} holdout recomputation(s). "
+        f"<p>{counts[EXPLORATION_QUERY]} exploration queries, "
+        f"{counts[HOLDOUT_CONFIRMATION]} holdout recomputation(s). "
         f"Holdout: {_e(state['holdout']['status'])}"
         + (f" (<code>{_e(state['holdout'].get('predicate'))}</code>)" if state["holdout"].get("predicate") else "")
         + ".</p>"
     )
-    cuts = [r for r in exposure if r.get("purpose") == "exploration_query"]
+    cuts = analysis.exposure(EXPLORATION_QUERY)
     if cuts:
         parts.append("<table><tr><th>Revision</th><th>Label</th><th>Cut</th><th>Result</th></tr>")
         for r in cuts:
@@ -144,8 +143,7 @@ def render(analysis: Analysis) -> dict:
     )
     parts.append("</body></html>")
 
-    out = analysis.root / "report" / "analysis.html"
-    write_atomic(out, "".join(parts).encode("utf-8"))
+    out = analysis.write_report("".join(parts))
     return {"schema": "alibi.rendered/1", "ok": True, "report": str(out), "badge": cav["badge"]}
 
 
