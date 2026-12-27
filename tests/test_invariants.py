@@ -6,6 +6,7 @@ import json
 
 import duckdb
 import pytest
+import yaml
 
 from alibi import caveats, engine, render
 from alibi.cli import main
@@ -95,7 +96,7 @@ def test_a_failed_opening_keeps_what_succeeded(make):
     assert state["revision"] == rev + 2
     assert state["holdout"]["recomputation"] == {"status": "failed", "findings": ["F1", "F2"], "finding": "F2", "code": "query_failed"}
     assert state["findings"]["F1"]["holdout_result_id"] and state["findings"]["F2"]["holdout_result_id"] is None
-    looks = [r["finding"] for r in d.a.read_jsonl(d.a.exposure_path) if r["purpose"] == "holdout_confirmation"]
+    looks = [r["finding"] for r in d.a.exposure("holdout_confirmation")]
     assert looks == ["F1"]
     with pytest.raises(AlibiFailure) as replay:
         engine.confirm_on_holdout(d.a, user_words="Final, open it.", request_id="c1", expected_revision=rev)
@@ -201,7 +202,7 @@ def test_every_run_is_logged(make):
     d = make()
     d.run(sql=GROUP_SQL, label="one", cut="all")
     d.run(sql=GROUP_SQL, label="again", cut="all")  # same result, still a look
-    looks = [r for r in d.a.read_jsonl(d.a.exposure_path) if r.get("purpose") == "exploration_query"]
+    looks = d.a.exposure("exploration_query")
     assert [r["label"] for r in looks] == ["one", "again"]
 
 
@@ -223,6 +224,24 @@ def test_batch_confirmation_only_in_express(make):
     e.decide_propose("periods", value="2026", rationale="r")
     e.decide_propose("segments", value="A/B", rationale="r")
     assert e.decide_confirm(None, user_words="All good.", all_pending=True)["confirmed"] == ["periods", "segments"]
+
+
+def test_a_refused_confirmation_leaves_no_line_in_the_decisions_log(make):
+    d = make(mode="express", holdout=None)
+    d.decide_propose("periods", value="2026", rationale="r")
+    assert code_of(d.decide_confirm, ["periods", "nope"], user_words="Both agreed.") == "nothing_to_confirm"
+    assert [e["event"] for e in d.a.decision_log()] == ["proposed"]
+
+
+def test_question_card_mirror_follows_the_state(make):
+    d = make(card=False)
+    d.card_propose({"question": "q"})
+    assert code_of(d.card_confirm, "Yes, go.") == "card_incomplete"
+    assert yaml.safe_load((d.a.root / "question.yaml").read_text())["status"] == "proposed"
+    d.card_propose({"question": "q", "decision": "d", "decision_owner": "o", "population": "p", "period": "p", "metric": "m"})
+    d.card_confirm("Yes, go.")
+    mirror = yaml.safe_load((d.a.root / "question.yaml").read_text())
+    assert mirror["status"] == "confirmed" and mirror["confirmed_in_analyst_words"] == "Yes, go."
 
 
 def test_changing_a_decision_makes_dependents_stale(make):
@@ -249,7 +268,7 @@ def test_numbers_must_come_from_the_result(make):
 def test_registry_tampering_is_detected(make):
     d = make()
     rid = d.run(sql=GROUP_SQL, label="by group")["result_id"]
-    path = d.a.registry_dir / f"{rid}.json"
+    path = d.a.root / ".alibi" / "registry" / f"{rid}.json"  # past the interface on purpose: an attack
     rec = json.loads(path.read_text())
     rec["values"]["rows"][0][2] = 999.0
     path.write_text(json.dumps(rec))

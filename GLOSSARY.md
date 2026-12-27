@@ -18,3 +18,16 @@ when the act happens, never undone. The exposure log may over-report, never unde
 **Recomputation**: running each finding's query again on the holdout, right after the holdout
 opening. It completes, fails, or is interrupted; a finding it did not reach stays unconfirmed for
 good (caveat `holdout_recomputation_failed`).
+
+**Analysis folder**: one ad hoc request, on disk. Its interface (`Analysis`, `src/alibi/store.py`)
+speaks the domain, not file paths: state, exposure log, decisions log, registry, queries,
+question card mirror, report. _Avoid_: store, repository.
+
+**Exposure log**: the append-only record of every read of business data (I3), one line per query
+with its purpose: structural inspection, exploration query, holdout confirmation. Evidence.
+
+**Decisions log**: the history of proposed, confirmed and withdrawn decisions (I4). It describes
+the state, so it is written after the state is saved, and a refused request leaves no line in it.
+
+**Question card mirror**: `question.yaml`, a readable copy of the card, regenerated after every
+save. A view of the state, never a source.
